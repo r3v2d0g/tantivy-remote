@@ -1,8 +1,9 @@
-use std::{io, path::Path, sync::Arc};
+use std::{cmp, io, path::Path, sync::Arc};
 
 use block_on_place::HandleExt;
 use derive_more::Debug;
 use eyre::Result;
+use futures::{StreamExt, TryStreamExt, stream};
 use sqlx::PgPool;
 use tantivy::{
     Directory, TantivyError,
@@ -176,6 +177,27 @@ impl FullDirectory {
         self
     }
 
+    /// Defines the number of [bundles][1] uploaded concurrently when syncing the
+    /// directory (i.e. on commit). Values below 1 are treated as 1.
+    ///
+    /// Each upload mostly waits on the object store's request latency, so uploading
+    /// a commit's bundles concurrently makes it pay that latency roughly once instead
+    /// of once per new segment. Each upload also uses [`with_write_chunks`][2] and
+    /// [`with_write_concurrency`][3], so a bundle larger than a chunk is sent as a
+    /// multipart upload.
+    ///
+    /// Default is 8.
+    ///
+    /// [1]: crate::bundle
+    /// [2]: Self::with_write_chunks
+    /// [3]: Self::with_write_concurrency
+    pub fn with_sync_concurrency(mut self, concurrency: usize) -> Self {
+        let concurrency = cmp::max(concurrency, 1);
+        self.context.sync_concurrency = concurrency;
+        self.metadata.context.sync_concurrency = concurrency;
+        self
+    }
+
     /// Defines the threshold for storing metadata files in the remote storage.
     ///
     /// Files smaller than this threshold will be stored in PostgreSQL.
@@ -342,6 +364,27 @@ impl FullDirectory {
 
         self.cache.file(&prefixed, open).await
     }
+
+    /// Writes `bytes` as the whole object at `object`, replacing it if it exists.
+    ///
+    /// Uses the configured write chunk size and concurrency, so `bytes` larger than a
+    /// chunk is sent as a multipart upload of chunk-sized parts.
+    async fn upload(&self, object: &str, bytes: &[u8]) -> io::Result<()> {
+        let mut writer = self.operator.writer_with(object).append(false);
+        if let Some(chunks) = self.context.write_chunks {
+            writer = writer.chunk(chunks);
+        }
+
+        if let Some(concurrency) = self.context.write_concurrency {
+            writer = writer.concurrent(concurrency);
+        }
+
+        let mut writer = writer.await?;
+        writer.write_from(bytes).await?;
+        writer.close().await?;
+
+        Ok(())
+    }
 }
 
 impl Directory for FullDirectory {
@@ -486,18 +529,13 @@ impl Directory for FullDirectory {
             files.push(file);
         }
 
-        // Write bundled objects and collect each component's byte range. The bundler is
-        // keyed by index-relative paths.
-        for bundle in self.rt.block_on_place(self.bundle.drain()) {
+        // Collect each bundle's object key and each component's byte range. The bundler
+        // is keyed by index-relative paths.
+        let bundles = self.rt.block_on_place(self.bundle.drain());
+        let mut uploads = Vec::with_capacity(bundles.len());
+        for bundle in bundles {
             let object = self.context.path(&bundle.path);
-            let object = object.try_to_str::<io::Error>()?;
-
-            self.rt.block_on_place(async {
-                let mut writer = self.operator.writer_with(object).append(false).await?;
-                writer.write_from(bundle.bytes.as_slice()).await?;
-                writer.close().await?;
-                io::Result::Ok(())
-            })?;
+            let object = object.try_to_str::<io::Error>()?.to_owned();
 
             for entry in bundle.entries {
                 let path = entry.path.try_to_str::<io::Error>()?;
@@ -505,7 +543,20 @@ impl Directory for FullDirectory {
 
                 files.push(file);
             }
+
+            uploads.push((object, bundle.bytes));
         }
+
+        // Upload the bundles concurrently: each upload mostly waits on the object store's
+        // request latency, so a commit with many new segments pays it roughly once
+        // instead of once per segment. Any failed upload fails the sync, before anything
+        // is published below.
+        self.rt.block_on_place(
+            stream::iter(&uploads)
+                .map(|(object, bytes)| self.upload(object, bytes))
+                .buffer_unordered(self.context.sync_concurrency)
+                .try_collect::<()>(),
+        )?;
 
         // Publish every file from this sync atomically in one PostgreSQL transaction.
         self.rt

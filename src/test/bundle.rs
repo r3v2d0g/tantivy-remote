@@ -7,10 +7,19 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use eyre::Result;
-use opendal::{Operator, services::Memory};
+use opendal::{
+    Buffer, Capability, Metadata, OperationContext, Operator,
+    raw::{
+        Layer, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite,
+        RpCreateDir, RpPresign, RpRename, RpStat, Service, ServiceInfo, Servicer, oio,
+    },
+    services::Memory,
+};
 use sqlx::PgPool;
 use tantivy::{
     DocAddress, Index, IndexSettings, ReloadPolicy, Score, TantivyDocument,
@@ -20,7 +29,7 @@ use tantivy::{
     query::QueryParser,
     schema::{STORED, SchemaBuilder, TEXT},
 };
-use tokio::task;
+use tokio::{task, time};
 use uuid::Uuid;
 
 use crate::{FullDirectory, LightDirectory, empty::Empty};
@@ -236,6 +245,267 @@ async fn bundling_with_tiny_cap_still_detects_empty() -> Result<()> {
     let dir_ = dir.clone();
     let read = task::spawn_blocking(move || read_file(&dir_, &path)).await??;
     assert_eq!(read, empty);
+
+    Ok(())
+}
+
+/// An opendal [`Layer`] which delays every write by [`SlowWrites::DELAY`], standing in
+/// for an object store's per-request latency.
+///
+/// opendal opens writers synchronously, so the delay is applied when a writer is
+/// closed, which is when the in-memory backend commits the object.
+#[derive(Debug)]
+struct SlowWrites;
+
+impl SlowWrites {
+    const DELAY: Duration = Duration::from_millis(100);
+}
+
+impl Layer for SlowWrites {
+    fn apply_service(&self, inner: Servicer) -> Servicer {
+        Arc::new(SlowWritesService { inner })
+    }
+}
+
+#[derive(Debug)]
+struct SlowWritesService {
+    inner: Servicer,
+}
+
+impl Service for SlowWritesService {
+    type Reader = oio::Reader;
+    type Writer = SlowWriter;
+    type Lister = oio::Lister;
+    type Deleter = oio::Deleter;
+    type Copier = oio::Copier;
+    type Composer = oio::Composer;
+
+    fn info(&self) -> ServiceInfo {
+        self.inner.info()
+    }
+
+    fn capability(&self) -> Capability {
+        self.inner.capability()
+    }
+
+    async fn create_dir(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: OpCreateDir,
+    ) -> opendal::Result<RpCreateDir> {
+        self.inner.create_dir(ctx, path, args).await
+    }
+
+    async fn stat(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: OpStat,
+    ) -> opendal::Result<RpStat> {
+        self.inner.stat(ctx, path, args).await
+    }
+
+    fn read(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: OpRead,
+    ) -> opendal::Result<Self::Reader> {
+        self.inner.read(ctx, path, args)
+    }
+
+    fn write(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: OpWrite,
+    ) -> opendal::Result<Self::Writer> {
+        let inner = self.inner.write(ctx, path, args)?;
+        Ok(SlowWriter { inner })
+    }
+
+    fn delete(&self, ctx: &OperationContext) -> opendal::Result<Self::Deleter> {
+        self.inner.delete(ctx)
+    }
+
+    fn list(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: OpList,
+    ) -> opendal::Result<Self::Lister> {
+        self.inner.list(ctx, path, args)
+    }
+
+    fn copy(
+        &self,
+        ctx: &OperationContext,
+        from: &str,
+        to: &str,
+        args: OpCopy,
+    ) -> opendal::Result<Self::Copier> {
+        self.inner.copy(ctx, from, to, args)
+    }
+
+    async fn rename(
+        &self,
+        ctx: &OperationContext,
+        from: &str,
+        to: &str,
+        args: OpRename,
+    ) -> opendal::Result<RpRename> {
+        self.inner.rename(ctx, from, to, args).await
+    }
+
+    async fn presign(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: OpPresign,
+    ) -> opendal::Result<RpPresign> {
+        self.inner.presign(ctx, path, args).await
+    }
+}
+
+struct SlowWriter {
+    inner: oio::Writer,
+}
+
+impl oio::Write for SlowWriter {
+    async fn write(&mut self, bs: Buffer) -> opendal::Result<()> {
+        self.inner.write(bs).await
+    }
+
+    async fn close(&mut self) -> opendal::Result<Metadata> {
+        time::sleep(SlowWrites::DELAY).await;
+        self.inner.close().await
+    }
+
+    async fn abort(&mut self) -> opendal::Result<()> {
+        self.inner.abort().await
+    }
+}
+
+/// A sync with many new segments uploads their bundles concurrently: with every upload
+/// taking [`SlowWrites::DELAY`], syncing 8 segments takes well under 8 times that.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_uploads_bundles_concurrently() -> Result<()> {
+    const SEGMENTS: usize = 8;
+
+    let index = Uuid::new_v4();
+    let pool = pool().await?;
+    let operator = operator()?.layer(SlowWrites);
+
+    let dir = FullDirectory::open(index, operator.clone(), pool.clone())
+        .await?
+        .with_bundling();
+
+    let files = (0..SEGMENTS)
+        .flat_map(|segment| {
+            [
+                (
+                    PathBuf::from(format!("seg{segment}.idx")),
+                    format!("postings of segment {segment}").into_bytes(),
+                ),
+                (
+                    PathBuf::from(format!("seg{segment}.term")),
+                    format!("terms of segment {segment}").into_bytes(),
+                ),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    let dir_ = dir.clone();
+    let files_ = files.clone();
+    let elapsed = task::spawn_blocking(move || -> Result<Duration> {
+        for (path, data) in &files_ {
+            write_file(&dir_, path, data)?;
+        }
+
+        let start = Instant::now();
+        dir_.sync_directory()?;
+        Ok(start.elapsed())
+    })
+    .await??;
+
+    let serial = SlowWrites::DELAY * SEGMENTS as u32;
+    assert!(
+        elapsed < serial / 2,
+        "syncing {SEGMENTS} bundles took {elapsed:?}, expected well under {serial:?}",
+    );
+
+    for segment in 0..SEGMENTS {
+        let object = format!("idx-{index}/seg{segment}.bundle");
+        assert!(operator.exists(&object).await?, "{object} must exist");
+    }
+
+    let dir_ = dir.clone();
+    let paths = files
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    let read = task::spawn_blocking(move || -> Result<Vec<Vec<u8>>> {
+        paths.iter().map(|path| read_file(&dir_, path)).collect()
+    })
+    .await??;
+
+    let expected = files.into_iter().map(|(_, data)| data).collect::<Vec<_>>();
+    assert_eq!(read, expected);
+
+    Ok(())
+}
+
+/// A bundle larger than the write chunk size is uploaded in chunks and still reads back
+/// byte-for-byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_uploads_bundle_larger_than_write_chunk() -> Result<()> {
+    const CHUNK: usize = 4 * 1024;
+
+    let index = Uuid::new_v4();
+    let pool = pool().await?;
+    let operator = operator()?;
+
+    let dir = FullDirectory::open(index, operator.clone(), pool.clone())
+        .await?
+        .with_bundling()
+        .with_write_chunks(CHUNK)
+        .with_write_concurrency(4);
+
+    let idx = (
+        PathBuf::from("seg.idx"),
+        (0..10 * CHUNK).map(|i| i as u8).collect::<Vec<_>>(),
+    );
+    let store = (
+        PathBuf::from("seg.store"),
+        (0..7 * CHUNK + 123)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+
+    let dir_ = dir.clone();
+    let files = [idx.clone(), store.clone()];
+    task::spawn_blocking(move || -> Result<()> {
+        for (path, data) in &files {
+            write_file(&dir_, path, data)?;
+        }
+        dir_.sync_directory()?;
+        Ok(())
+    })
+    .await??;
+
+    let object = operator.stat(&format!("idx-{index}/seg.bundle")).await?;
+    assert_eq!(
+        object.content_length(),
+        (idx.1.len() + store.1.len()) as u64,
+    );
+
+    let dir_ = dir.clone();
+    let read = task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((read_file(&dir_, &idx.0)?, read_file(&dir_, &store.0)?))
+    })
+    .await??;
+    assert_eq!(read, (idx.1, store.1));
 
     Ok(())
 }

@@ -15,6 +15,15 @@ pub(crate) const DEFAULT_THRESHOLD: usize = 512 * 1024; // 512 KB
 /// [1]: crate::bundle
 pub(crate) const DEFAULT_BUNDLE_MAX_FILE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
+/// Default number of [bundles][1] uploaded concurrently when syncing a directory.
+///
+/// Each upload spends most of its time waiting on the object store's request latency
+/// rather than on bandwidth, so uploading a commit's bundles concurrently makes the
+/// commit pay that latency roughly once instead of once per new segment.
+///
+/// [1]: crate::bundle
+pub(crate) const DEFAULT_SYNC_CONCURRENCY: usize = 8;
+
 /// Configuration shared across a [`FullDirectory`][1], its [`MetadataStore`][2] and
 /// the [`File`][3] handles it hands out.
 ///
@@ -54,6 +63,13 @@ pub(crate) struct Context {
     ///
     /// [1]: crate::bundle
     pub bundle_max_file_bytes: usize,
+
+    /// The number of [bundles][1] uploaded concurrently when syncing a directory.
+    ///
+    /// Always at least 1.
+    ///
+    /// [1]: crate::bundle
+    pub sync_concurrency: usize,
 }
 
 impl Context {
@@ -68,6 +84,7 @@ impl Context {
             write_concurrency: None,
             bundle: false,
             bundle_max_file_bytes: DEFAULT_BUNDLE_MAX_FILE_BYTES,
+            sync_concurrency: DEFAULT_SYNC_CONCURRENCY,
         }
     }
 

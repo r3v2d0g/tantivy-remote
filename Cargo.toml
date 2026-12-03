@@ -1,7 +1,7 @@
 [package]
 name = "tantivy-remote"
 description = "tantivy with opendal and sqlx"
-version = "0.10.0"
+version = "0.10.1"
 homepage = "https://github.com/r3v2d0g/tantivy-remote"
 documentation = "https://docs.rs/tantivy-remote"
 license = "MPL-2.0"
@@ -24,6 +24,7 @@ async-trait = "0.1"
 block-on-place = "0.1"
 derive_more = { version = "2.0", features = ["debug", "deref", "from"] }
 eyre = "0.6"
+futures = "0.3"
 gxhash = "3.5"
 opendal = "0.59"
 pin-project-lite = "0.2"

@@ -33,9 +33,9 @@
 //! stored normally: `.store` always encodes the (per-document) doc store, and
 //! `.del` is only ever written when there actually are deletes.
 //!
-//! [1]: <https://docs.rs/tantivy/0.26/src/tantivy/directory/footer.rs.html>
+//! [1]: <https://docs.rs/tantivy/0.27/src/tantivy/directory/footer.rs.html>
 //! [2]: tantivy::SegmentComponent
-//! [3]: <https://docs.rs/tantivy/0.26/src/tantivy/directory/composite_file.rs.html>
+//! [3]: <https://docs.rs/tantivy/0.27/src/tantivy/directory/composite_file.rs.html>
 //! [`.pos`]: Empty::Composite
 //! [`.fast`]: Empty::Fast
 //! [`.fieldnorm`]: Empty::Composite
@@ -45,13 +45,13 @@
 use std::{cmp, path::Path};
 
 /// The empty [`CompositeFile`][1] serialization (`.idx`, `.pos`, `.term`,
-/// `.fieldnorm`), as written by tantivy `0.26`.
+/// `.fieldnorm`), as written by tantivy `0.27`.
 ///
-/// [1]: <https://docs.rs/tantivy/0.26/src/tantivy/directory/composite_file.rs.html>
+/// [1]: <https://docs.rs/tantivy/0.27/src/tantivy/directory/composite_file.rs.html>
 const EMPTY_COMPOSITE: &[u8] = include_bytes!("empty/composite.bin");
 
 /// The empty columnar fast-field serialization (`.fast`), as written by tantivy
-/// `0.26`.
+/// `0.27`.
 const EMPTY_FAST: &[u8] = include_bytes!("empty/fast.bin");
 
 /// The logically-empty serialization of a [`SegmentComponent`][1].

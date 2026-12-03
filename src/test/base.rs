@@ -15,9 +15,7 @@ use crate::FullDirectory;
 #[tokio::test(flavor = "multi_thread")]
 async fn basic() {
     let service = Memory::default();
-    let operator = Operator::new(service)
-        .expect("failed to create operator")
-        .finish();
+    let operator = Operator::new(service).expect("failed to create operator");
 
     let index = Uuid::new_v4();
     let pool = PgPool::connect("postgresql://postgres:postgres@localhost:15432/postgres")

@@ -16,9 +16,7 @@ async fn pool() -> PgPool {
 /// Builds an in-memory operator for the object store backend.
 fn operator() -> Operator {
     let service = Memory::default();
-    Operator::new(service)
-        .expect("failed to create operator")
-        .finish()
+    Operator::new(service).expect("failed to create operator")
 }
 
 /// Returns the raw `content` column for the given metadata path, where the outer

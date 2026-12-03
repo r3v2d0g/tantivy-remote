@@ -33,7 +33,7 @@ async fn pool() -> Result<PgPool> {
 
 /// Builds an in-memory operator for the object store backend.
 fn operator() -> Result<Operator> {
-    let operator = Operator::new(Memory::default())?.finish();
+    let operator = Operator::new(Memory::default())?;
     Ok(operator)
 }
 

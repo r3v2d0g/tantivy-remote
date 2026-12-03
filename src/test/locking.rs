@@ -14,9 +14,7 @@ async fn advisory_writer_lock_contends_and_releases() {
     let pool = PgPool::connect("postgresql://postgres:postgres@localhost:15432/postgres")
         .await
         .expect("failed to connect to database");
-    let operator = Operator::new(Memory::default())
-        .expect("failed to create operator")
-        .finish();
+    let operator = Operator::new(Memory::default()).expect("failed to create operator");
     let index = Uuid::new_v4();
 
     let first = FullDirectory::open(index, operator.clone(), pool.clone())
@@ -63,9 +61,7 @@ async fn writer_fence_blocks_unfenced_and_stale_mutations() {
     let pool = PgPool::connect("postgresql://postgres:postgres@localhost:15432/postgres")
         .await
         .expect("failed to connect to database");
-    let operator = Operator::new(Memory::default())
-        .expect("failed to create operator")
-        .finish();
+    let operator = Operator::new(Memory::default()).expect("failed to create operator");
     let index = Uuid::new_v4();
 
     let directory = FullDirectory::open(index, operator.clone(), pool.clone())

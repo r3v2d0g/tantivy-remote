@@ -43,9 +43,7 @@ async fn pool(read_only: bool) -> PgPool {
 }
 
 fn operator() -> Operator {
-    Operator::new(Memory::default())
-        .expect("failed to create in-memory operator")
-        .finish()
+    Operator::new(Memory::default()).expect("failed to create in-memory operator")
 }
 
 async fn directory_exists(pool: &PgPool, index: Uuid) -> bool {

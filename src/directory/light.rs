@@ -433,7 +433,7 @@ impl<D: Directory + Clone> Directory for LightDirectory<D> {
         self.inner.sync_directory()?;
 
         // Publish every bundled component from this sync atomically in one PostgreSQL
-        // transaction, after the inner directory has made the bundle files durable.
+        // statement, after the inner directory has made the bundle files durable.
         self.rt
             .block_on_place(self.metadata.create_files(files))
             .map_err(io::Error::other)

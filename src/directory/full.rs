@@ -240,6 +240,25 @@ impl FullDirectory {
         self
     }
 
+    /// Trusts that the segment component files opened for writing are new, as they
+    /// are named after segment IDs which are never reused, so that [`open_write`][1]
+    /// skips the PostgreSQL lookup it otherwise makes to refuse an existing path:
+    /// one query per component of every new segment.
+    ///
+    /// Deletes files (`.del`) are still looked up, as they are named after the
+    /// segment they belong to. An existing path is still refused when the directory
+    /// is synced, as recording it in PostgreSQL fails, but only after its bytes were
+    /// uploaded.
+    ///
+    /// Disabled by default.
+    ///
+    /// [1]: Directory::open_write
+    pub fn with_unique_writes(mut self) -> Self {
+        self.context.unique_writes = true;
+        self.metadata.context.unique_writes = true;
+        self
+    }
+
     /// Loads all non-deleted file records for this index into the local lookup cache in
     /// one PostgreSQL query.
     ///
@@ -431,11 +450,14 @@ impl Directory for FullDirectory {
         // it as created so it is visible before the directory is synced.
         let path = filepath.try_to_str::<OpenWriteError>()?;
         let mut entry = self.rt.block_on_place(async {
-            let exists = self
-                .metadata
-                .file_exists(path)
-                .await
-                .map_err(OpenWriteError::wrapper(filepath))?;
+            let exists = if self.context.unique_writes && bundle::is_bundleable(filepath) {
+                false
+            } else {
+                self.metadata
+                    .file_exists(path)
+                    .await
+                    .map_err(OpenWriteError::wrapper(filepath))?
+            };
 
             if exists {
                 return Err(OpenWriteError::FileAlreadyExists(filepath.into()));
@@ -558,7 +580,7 @@ impl Directory for FullDirectory {
                 .try_collect::<()>(),
         )?;
 
-        // Publish every file from this sync atomically in one PostgreSQL transaction.
+        // Publish every file from this sync atomically in one PostgreSQL statement.
         self.rt
             .block_on_place(self.metadata.create_files(files))
             .map_err(io::Error::other)?;

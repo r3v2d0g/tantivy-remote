@@ -11,6 +11,7 @@ use derive_more::Debug;
 use eyre::{Context as _, Result};
 use opendal::Operator;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::{
     cache::FileLookupCache,
@@ -18,6 +19,26 @@ use crate::{
     lock::{FenceState, WriterFence},
     utils::{PathExt, WrapIoErrorExt},
 };
+
+/// Expands to the common table expression checking the writer fence of a mutation.
+///
+/// Selects (and locks) the directory row of the index (`$1`) only while it holds
+/// the writer token `$2`, or no token when `$2` is `NULL`. Every mutating statement
+/// starts with it and only writes when it matched, so the fence check and the
+/// mutation are a single atomic statement, without an explicit transaction.
+macro_rules! fence {
+    () => {
+        r#"
+        fence AS (
+            SELECT 1
+            FROM tantivy.directories
+            WHERE index = $1
+              AND writer_token IS NOT DISTINCT FROM $2::UUID
+            FOR UPDATE
+        )
+        "#
+    };
+}
 
 /// Takes care of storing and retrieving metadata about indexes.
 ///
@@ -282,7 +303,7 @@ impl MetadataStore {
     /// On success the local lookup cache is updated for `path`.
     ///
     /// Returns an error if `path` already exists as a live or soft-deleted row
-    /// (`INSERT … ON CONFLICT DO NOTHING` inserts nothing). The lookup cache is not
+    /// (the unique violation fails the `INSERT`). The lookup cache is not
     /// updated in that case, so a failed create cannot report the file as present.
     ///
     /// [1]: crate::empty
@@ -297,18 +318,27 @@ impl MetadataStore {
             .await
     }
 
-    /// Creates all supplied non-metadata files in one PostgreSQL transaction.
+    /// Creates all supplied non-metadata files in one PostgreSQL statement.
     ///
-    /// The local lookup cache is updated only after the transaction commits, so neither
-    /// PostgreSQL nor the cache can expose a partially created set.
+    /// The writer fence is checked, and every file inserted, by that single statement
+    /// (see [`fence!`]), so neither PostgreSQL nor the local lookup cache can expose a
+    /// partially created set, and a commit costs one round trip whatever the number
+    /// of files.
+    ///
+    /// Fails with [`io::ErrorKind::AlreadyExists`] if one of the paths already exists
+    /// as a live or soft-deleted row, in which case nothing is inserted.
     pub(crate) async fn create_files(&self, files: Vec<NewFile>) -> sqlx::Result<()> {
         if files.is_empty() {
             return Ok(());
         }
 
-        let mut transaction = self.pool.begin().await?;
-        self.ensure_writer_fence(&mut transaction).await?;
-        let mut records = Vec::with_capacity(files.len());
+        let token = self.fence_token()?;
+        let count = files.len();
+        let mut paths = Vec::with_capacity(count);
+        let mut empties = Vec::with_capacity(count);
+        let mut offsets = Vec::with_capacity(count);
+        let mut lengths = Vec::with_capacity(count);
+        let mut records = Vec::with_capacity(count);
 
         for file in files {
             let (byte_offset, byte_length) = match file.bundle {
@@ -316,33 +346,10 @@ impl MetadataStore {
                 None => (0, None),
             };
 
-            let create = sqlx::query_scalar(
-                r#"
-                INSERT INTO tantivy.files (index, path, is_empty, byte_offset, byte_length)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT DO NOTHING
-                RETURNING 1
-                "#,
-            );
-
-            let inserted: Option<i32> = create
-                .bind(self.context.index)
-                .bind(&file.path)
-                .bind(file.is_empty)
-                .bind(byte_offset)
-                .bind(byte_length)
-                .fetch_optional(&mut *transaction)
-                .await?;
-
-            if inserted.is_none() {
-                transaction.rollback().await?;
-
-                return Err(sqlx::Error::Io(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("file already exists: {}", file.path),
-                )));
-            }
-
+            paths.push(file.path.clone());
+            empties.push(file.is_empty);
+            offsets.push(byte_offset);
+            lengths.push(byte_length);
             records.push((
                 file.path,
                 FileRecord {
@@ -353,7 +360,51 @@ impl MetadataStore {
             ));
         }
 
-        transaction.commit().await?;
+        // A plain `INSERT` (no `ON CONFLICT`): an existing path fails the whole
+        // statement with a unique violation, so nothing is inserted.
+        let create = sqlx::query_scalar(concat!(
+            "WITH ",
+            fence!(),
+            r#",
+            inserted AS (
+                INSERT INTO tantivy.files (index, path, is_empty, byte_offset, byte_length)
+                SELECT $1, file.path, file.is_empty, file.byte_offset, file.byte_length
+                FROM UNNEST($3::TEXT[], $4::BOOL[], $5::INT8[], $6::INT8[])
+                  AS file (path, is_empty, byte_offset, byte_length)
+                WHERE EXISTS (SELECT 1 FROM fence)
+                RETURNING 1
+            )
+            SELECT COUNT(*) FROM inserted
+            "#
+        ));
+
+        let inserted: Result<i64, _> = create
+            .bind(self.context.index)
+            .bind(token)
+            .bind(&paths)
+            .bind(&empties)
+            .bind(&offsets)
+            .bind(&lengths)
+            .fetch_one(&self.pool)
+            .await;
+
+        let inserted = match inserted {
+            Ok(inserted) => inserted,
+            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+                let message = format!("file already exists: {}", error.message());
+                let error = io::Error::new(io::ErrorKind::AlreadyExists, message);
+
+                return Err(sqlx::Error::Io(error));
+            }
+
+            Err(error) => return Err(error),
+        };
+
+        // Nothing is inserted when the fence does not match, and everything otherwise.
+        if inserted == 0 {
+            return Err(self.fence_error(token));
+        }
+
         for (path, record) in records {
             self.files.insert(path, record);
         }
@@ -366,31 +417,38 @@ impl MetadataStore {
     /// Returns `true` if the file was deleted, `false` if it did not exist or was
     /// already deleted.
     ///
-    /// On a successful delete the path is removed from the local lookup cache.
+    /// The writer fence is checked by the same statement (see [`fence!`]). On a
+    /// successful delete the path is removed from the local lookup cache.
     pub async fn delete_file(&self, path: &str) -> sqlx::Result<bool> {
-        let mut transaction = self.pool.begin().await?;
-        self.ensure_writer_fence(&mut transaction).await?;
+        let token = self.fence_token()?;
+        let update = sqlx::query_as(concat!(
+            "WITH ",
+            fence!(),
+            r#",
+            deleted AS (
+                UPDATE tantivy.files
+                SET deleted_at = NOW()
+                WHERE index = $1
+                  AND path = $3
+                  AND deleted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM fence)
+                RETURNING 1
+            )
+            SELECT EXISTS (SELECT 1 FROM fence), EXISTS (SELECT 1 FROM deleted)
+            "#
+        ));
 
-        let update = sqlx::query_scalar(
-            r#"
-            UPDATE tantivy.files
-            SET deleted_at = NOW()
-            WHERE index = $1
-              AND path = $2
-              AND deleted_at IS NULL
-            RETURNING 1
-            "#,
-        );
-
-        let row: Option<i32> = update
+        let (fenced, deleted): (bool, bool) = update
             .bind(self.context.index)
+            .bind(token)
             .bind(path)
-            .fetch_optional(&mut *transaction)
+            .fetch_one(&self.pool)
             .await?;
 
-        transaction.commit().await?;
+        if !fenced {
+            return Err(self.fence_error(token));
+        }
 
-        let deleted = row.is_some();
         if deleted {
             self.files.remove(path);
         }
@@ -476,40 +534,7 @@ impl MetadataStore {
     pub async fn write_metadata(&self, filepath: &Path, content: &[u8]) -> io::Result<()> {
         // Below `threshold`, we write to PostgreSQL.
         if content.len() < self.context.threshold {
-            let mut transaction = self
-                .pool
-                .begin()
-                .await
-                .map_err(io::Error::wrapper(filepath))?;
-            self.ensure_writer_fence(&mut transaction)
-                .await
-                .map_err(io::Error::wrapper(filepath))?;
-
-            let query = sqlx::query(
-                r#"
-                INSERT INTO tantivy.metadata
-                  (index, path, content)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (index, path)
-                DO UPDATE SET content = EXCLUDED.content
-                "#,
-            );
-
-            let path = filepath.try_to_str::<io::Error>()?;
-            query
-                .bind(self.context.index)
-                .bind(path)
-                .bind(content)
-                .execute(&mut *transaction)
-                .await
-                .map_err(io::Error::wrapper(filepath))?;
-
-            transaction
-                .commit()
-                .await
-                .map_err(io::Error::wrapper(filepath))?;
-
-            return Ok(());
+            return self.upsert_metadata(filepath, Some(content)).await;
         }
 
         // Fail fast if this instance already lost its writer fence, before writing
@@ -539,104 +564,71 @@ impl MetadataStore {
         // Record a marker row with `NULL` content so that `read_metadata` knows the
         // bytes live in the object store. This also clears any inline content left over
         // from a previous below-threshold write.
-        let mut transaction = self
-            .pool
-            .begin()
-            .await
-            .map_err(io::Error::wrapper(filepath))?;
-        self.ensure_writer_fence(&mut transaction)
-            .await
-            .map_err(io::Error::wrapper(filepath))?;
+        self.upsert_metadata(filepath, None).await
+    }
 
-        let query = sqlx::query(
+    /// Stores `content` as the metadata file at `filepath`, or a marker row telling
+    /// that its bytes live in the object store if `content` is `None`.
+    ///
+    /// The writer fence is checked by the same statement (see [`fence!`]).
+    async fn upsert_metadata(&self, filepath: &Path, content: Option<&[u8]>) -> io::Result<()> {
+        let token = self.fence_token().map_err(io::Error::wrapper(filepath))?;
+
+        let query = sqlx::query_scalar(concat!(
+            "WITH ",
+            fence!(),
             r#"
-            INSERT INTO tantivy.metadata
-              (index, path, content)
-            VALUES ($1, $2, NULL)
+            INSERT INTO tantivy.metadata (index, path, content)
+            SELECT $1, $3, $4
+            FROM fence
             ON CONFLICT (index, path)
-            DO UPDATE SET content = NULL
-            "#,
-        );
+            DO UPDATE SET content = EXCLUDED.content
+            RETURNING 1
+            "#
+        ));
 
         let path = filepath.try_to_str::<io::Error>()?;
-        query
+        let written: Option<i32> = query
             .bind(self.context.index)
+            .bind(token)
             .bind(path)
-            .execute(&mut *transaction)
+            .bind(content)
+            .fetch_optional(&self.pool)
             .await
             .map_err(io::Error::wrapper(filepath))?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(io::Error::wrapper(filepath))?;
+        if written.is_none() {
+            let error = self.fence_error(token);
+            return Err(io::Error::wrapper(filepath)(error));
+        }
 
         Ok(())
     }
 
-    /// Ensures this store's writer fence still matches `tantivy.directories`.
+    /// Returns the writer token the directory row must hold for this store to
+    /// mutate the index: `None` when no writer lock is held, in which case no other
+    /// writer may hold it either.
     ///
-    /// Must run inside `transaction` before any mutating statement so a lost or
-    /// superseded writer cannot publish changes.
-    async fn ensure_writer_fence(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    ) -> sqlx::Result<()> {
+    /// Fails if the advisory-lock session of this store's writer died.
+    fn fence_token(&self) -> sqlx::Result<Option<Uuid>> {
         match self.fence.state() {
             FenceState::Lost => Err(sqlx::Error::Io(io::Error::other(
                 "writer fence lost: advisory lock session died",
             ))),
 
-            FenceState::Open => {
-                let query = sqlx::query_scalar(
-                    r#"
-                    SELECT 1
-                    FROM tantivy.directories
-                    WHERE index = $1
-                      AND writer_token IS NULL
-                    FOR UPDATE
-                    "#,
-                );
-
-                let row: Option<i32> = query
-                    .bind(self.context.index)
-                    .fetch_optional(&mut **transaction)
-                    .await?;
-
-                if row.is_some() {
-                    Ok(())
-                } else {
-                    Err(sqlx::Error::Io(io::Error::other(
-                        "writer fence held by another writer",
-                    )))
-                }
-            }
-
-            FenceState::Held(token) => {
-                let query = sqlx::query_scalar(
-                    r#"
-                    SELECT 1
-                    FROM tantivy.directories
-                    WHERE index = $1
-                      AND writer_token = $2
-                    FOR UPDATE
-                    "#,
-                );
-
-                let row: Option<i32> = query
-                    .bind(self.context.index)
-                    .bind(token)
-                    .fetch_optional(&mut **transaction)
-                    .await?;
-
-                if row.is_some() {
-                    Ok(())
-                } else {
-                    Err(sqlx::Error::Io(io::Error::other(
-                        "writer fence stale or lost",
-                    )))
-                }
-            }
+            FenceState::Open => Ok(None),
+            FenceState::Held(token) => Ok(Some(token)),
         }
+    }
+
+    /// Returns the error of a mutation the writer fence rejected, `token` being what
+    /// [`Self::fence_token`] returned.
+    fn fence_error(&self, token: Option<Uuid>) -> sqlx::Error {
+        let message = match token {
+            None => "writer fence held by another writer",
+            Some(_) => "writer fence stale or lost",
+        };
+
+        sqlx::Error::Io(io::Error::other(message))
     }
 }

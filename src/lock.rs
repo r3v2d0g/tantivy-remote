@@ -101,6 +101,7 @@ impl AdvisoryLocks {
                 LockError::IoError(error)
             })?;
 
+        let token = writer.then(Uuid::new_v4);
         let acquired = if lock.is_blocking {
             let query = sqlx::query("SELECT pg_advisory_lock($1)")
                 .bind(key)
@@ -113,6 +114,37 @@ impl AdvisoryLocks {
                     let error = Arc::new(io::Error::other(error));
                     LockError::IoError(error)
                 })?
+        } else if let Some(token) = token {
+            // Taking the lock and publishing the fencing token in one statement saves a
+            // round trip per writer: the token is only written when the lock was
+            // acquired, `locked` being evaluated once, before the `UPDATE` reads it.
+            let query = sqlx::query_scalar(
+                r#"
+                WITH locked AS MATERIALIZED (
+                    SELECT pg_try_advisory_lock($1) AS acquired
+                ),
+                published AS (
+                    UPDATE tantivy.directories
+                    SET writer_token = $2
+                    WHERE index = $3
+                      AND (SELECT acquired FROM locked)
+                    RETURNING 1
+                )
+                SELECT acquired
+                FROM locked
+                "#,
+            );
+
+            let query = query
+                .bind(key)
+                .bind(token)
+                .bind(self.index)
+                .fetch_one(&mut *connection);
+
+            self.rt.block_on_place(query).map_err(|error| {
+                let error = Arc::new(io::Error::other(error));
+                LockError::IoError(error)
+            })?
         } else {
             let query = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
                 .bind(key)
@@ -128,8 +160,10 @@ impl AdvisoryLocks {
             return Err(LockError::LockBusy);
         }
 
-        let token = if writer {
-            let token = Uuid::new_v4();
+        // A blocking writer lock publishes its token once acquired.
+        if let Some(token) = token
+            && lock.is_blocking
+        {
             let query = sqlx::query(
                 r#"
                 UPDATE tantivy.directories
@@ -143,13 +177,11 @@ impl AdvisoryLocks {
                 let error = Arc::new(io::Error::other(error));
                 LockError::IoError(error)
             })?;
+        }
 
+        if let Some(token) = token {
             self.fence.set(FenceState::Held(token));
-
-            Some(token)
-        } else {
-            None
-        };
+        }
 
         let (shutdown, shutdown_rx) = oneshot::channel();
         let task = self.rt.spawn(AdvisoryLockGuard::hold(
@@ -221,32 +253,36 @@ impl AdvisoryLockGuard {
         loop {
             select! {
                 _ = &mut shutdown => {
-                    if let Some(token) = token {
-                        let query = sqlx::query(
-                            r#"
+                    // Clearing the fencing token and unlocking in one statement saves a
+                    // round trip per writer. The lock is released before the `UPDATE`
+                    // commits, but the next writer's `UPDATE` waits on its row lock, so
+                    // its token can never be cleared by this one.
+                    let query = sqlx::query_scalar::<_, bool>(
+                        r#"
+                        WITH cleared AS (
                             UPDATE tantivy.directories
                             SET writer_token = NULL
                             WHERE index = $1
                               AND writer_token = $2
-                            "#,
-                        );
+                            RETURNING 1
+                        )
+                        SELECT pg_advisory_unlock($3)
+                        "#,
+                    );
 
-                        let query = query
-                            .bind(index)
-                            .bind(token)
-                            .execute(&mut *connection);
-                        let _ = query.await;
-                        // Keep `Lost` if the keepalive already poisoned the fence.
-                        if matches!(fence.state(), FenceState::Held(_)) {
-                            fence.set(FenceState::Open);
-                        }
-                    }
-
-                    let query = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+                    let query = query
+                        .bind(index)
+                        .bind(token)
                         .bind(key)
                         .fetch_one(&mut *connection);
 
                     let unlocked = query.await;
+
+                    // Keep `Lost` if the keepalive already poisoned the fence.
+                    if token.is_some() && matches!(fence.state(), FenceState::Held(_)) {
+                        fence.set(FenceState::Open);
+                    }
+
                     if matches!(unlocked, Ok(true)) {
                         // Returning an explicitly unlocked connection to the pool is safe.
                         drop(connection);

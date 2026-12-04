@@ -431,3 +431,132 @@ async fn create_files_is_atomic() -> Result<()> {
 
     Ok(())
 }
+
+/// With unique writes, opening new files for writing makes no PostgreSQL lookup,
+/// and syncing still records them.
+#[tokio::test(flavor = "multi_thread")]
+async fn unique_writes_skip_the_lookup_of_new_files() -> Result<()> {
+    let index = Uuid::new_v4();
+    let pool = pool().await?;
+    let directory = crate::FullDirectory::open(index, operator()?, pool)
+        .await?
+        .with_bundling()
+        .with_unique_writes();
+
+    let directory_ = directory.clone();
+    task::spawn_blocking(move || {
+        write_file(&directory_, Path::new("seg.idx"), b"postings")?;
+        write_file(&directory_, Path::new("seg.term"), b"terms")?;
+        directory_.sync_directory()?;
+
+        Ok::<_, eyre::Report>(())
+    })
+    .await??;
+
+    assert_eq!(directory.file_lookup_query_count(), 0);
+
+    let directory_ = directory.clone();
+    let read = task::spawn_blocking(move || read_file(&directory_, Path::new("seg.term")));
+    assert_eq!(read.await??, b"terms");
+
+    Ok(())
+}
+
+/// A sync with a duplicate path, whether repeated in the sync or already recorded,
+/// fails with `AlreadyExists` and inserts none of its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_files_with_duplicate_path_inserts_nothing() -> Result<()> {
+    let index = Uuid::new_v4();
+    let pool = pool().await?;
+    let operator = operator()?;
+    let context = Context::new(index);
+    let store = MetadataStore::open(
+        &context,
+        pool.clone(),
+        operator.clone(),
+        WriterFence::default(),
+    )
+    .await?;
+
+    let result = store
+        .create_files(vec![
+            NewFile::new("a.idx", false, None),
+            NewFile::new("dup.idx", false, None),
+            NewFile::new("dup.idx", true, None),
+        ])
+        .await;
+
+    assert!(
+        matches!(&result, Err(sqlx::Error::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists),
+        "expected AlreadyExists, got {result:?}",
+    );
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tantivy.files WHERE index = $1")
+        .bind(index)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 0, "a sync repeating a path must insert nothing");
+
+    // Through a directory with unique writes, a recorded path is only refused at sync.
+    let first = crate::FullDirectory::open(index, operator.clone(), pool.clone()).await?;
+    let first_ = first.clone();
+    task::spawn_blocking(move || write_file_synced(&first_, Path::new("seg.idx"), b"first"))
+        .await??;
+
+    let second = crate::FullDirectory::open(index, operator, pool.clone())
+        .await?
+        .with_unique_writes();
+    let second_ = second.clone();
+    let result = task::spawn_blocking(move || {
+        write_file(&second_, Path::new("seg.idx"), b"second")?;
+        write_file(&second_, Path::new("new.idx"), b"new")?;
+        Ok::<_, eyre::Report>(second_.sync_directory())
+    })
+    .await??;
+
+    let error = result.err().ok_or_else(|| eyre::eyre!("duplicate sync succeeded"))?;
+    assert!(
+        format!("{error:?}").contains("AlreadyExists"),
+        "expected AlreadyExists, got {error:?}",
+    );
+    assert_eq!(second.file_lookup_query_count(), 0);
+
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM tantivy.files WHERE index = $1 ORDER BY path")
+            .bind(index)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(paths, vec!["seg.idx".to_owned()]);
+
+    Ok(())
+}
+
+/// With unique writes, opening a deletes file (`.del`) for writing still looks its
+/// path up, and refuses an existing one.
+#[tokio::test(flavor = "multi_thread")]
+async fn unique_writes_still_look_up_deletes() -> Result<()> {
+    let index = Uuid::new_v4();
+    let pool = pool().await?;
+    let operator = operator()?;
+    let path = Path::new("seg.1.del");
+
+    let first = crate::FullDirectory::open(index, operator.clone(), pool.clone())
+        .await?
+        .with_unique_writes();
+    let first_ = first.clone();
+    task::spawn_blocking(move || write_file_synced(&first_, path, b"deletes")).await??;
+    assert_eq!(first.file_lookup_query_count(), 1);
+
+    let second = crate::FullDirectory::open(index, operator, pool)
+        .await?
+        .with_unique_writes();
+    let second_ = second.clone();
+    let result = task::spawn_blocking(move || second_.open_write(path).map(drop)).await?;
+    assert!(
+        matches!(&result, Err(tantivy::directory::error::OpenWriteError::FileAlreadyExists(p)) if p == path),
+        "expected FileAlreadyExists, got {result:?}",
+    );
+    assert_eq!(second.file_lookup_query_count(), 1);
+
+    Ok(())
+}

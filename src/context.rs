@@ -70,6 +70,11 @@ pub(crate) struct Context {
     ///
     /// [1]: crate::bundle
     pub sync_concurrency: usize,
+
+    /// Whether the segment component files (other than deletes) opened for writing
+    /// are trusted to be new, so that opening them skips the PostgreSQL lookup
+    /// refusing an existing path.
+    pub unique_writes: bool,
 }
 
 impl Context {
@@ -85,6 +90,7 @@ impl Context {
             bundle: false,
             bundle_max_file_bytes: DEFAULT_BUNDLE_MAX_FILE_BYTES,
             sync_concurrency: DEFAULT_SYNC_CONCURRENCY,
+            unique_writes: false,
         }
     }
 

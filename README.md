@@ -66,7 +66,7 @@ not close an otherwise idle session and release its advisory lock.
 Acquiring the writer lock also publishes a fencing token on
 `tantivy.directories.writer_token`. Mutating metadata operations
 (`create_files`, `delete_file`, `write_metadata`) check that token in the same
-PostgreSQL transaction as the mutation. If the lock session dies, the local fence
+PostgreSQL statement as the mutation. If the lock session dies, the local fence
 is poisoned and the token is cleared best-effort, so this writer cannot publish
 further changes; if another writer takes over, the rotated token rejects the stale
 writer the same way.
